@@ -27,6 +27,10 @@ from network_state import event_link, event_node
 from protocol import APPEND_ACK_BASE as _ACK, CLIENT_REQ_BASE, lab5_id_for
 
 
+# G920 configured for 900 degrees lock-to-lock, decoded as -1000..1000.
+BLINK_CANCEL_AXIS = round(15 * 1000 / 450)
+
+
 def catalog_filters():
     """Subscribe to the Lab 3 catalog and the Lab 5 range, excluding EFF and RTR.
 
@@ -143,6 +147,7 @@ class Cockpit:
         self.last_fault = float("-inf")
         self.blink_state = 0
         self.desired_blink = 0
+        self.cancel_armed = False
         self.phase = 0
         self.next_edge = time.monotonic()
         self.button_previous = 0
@@ -326,12 +331,21 @@ class Cockpit:
             self.test_press(now)
         # Rising edges toggle left/right request; both buttons request hazards.
         rising = buttons & ~self.button_previous
+        if rising & 0x30:
+            self.cancel_armed = False
         if rising & 0x30 == 0x30:
             self.desired_blink = 0 if self.desired_blink == 3 else 3
         elif rising & 0x20:
             self.desired_blink = 0 if self.desired_blink == 1 else 1
         elif rising & 0x10:
             self.desired_blink = 0 if self.desired_blink == 2 else 2
+        if self.desired_blink in (1, 2):
+            turn_axis = -steer if self.desired_blink == 1 else steer
+            if turn_axis >= BLINK_CANCEL_AXIS:
+                self.cancel_armed = True
+            elif self.cancel_armed:
+                self.desired_blink = 0
+                self.cancel_armed = False
         self.button_previous = buttons
         if self.inject:
             throttle = 101  # Valid CRC, invalid semantic range.
