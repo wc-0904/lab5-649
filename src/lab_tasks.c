@@ -12,10 +12,14 @@
 #include "time_sync.h"
 #include "pps.h"
 #include "cluster_config.h"
+#if LAB_FINAL_DEMO
+#include "feedback.h"
+#endif
 #include <zephyr/drivers/watchdog.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 #include <string.h>
+#include <stdlib.h>
 
 /** @brief Per-thread stack budget; must be checked on the target. */
 #define LAB_STACK_SIZE 1536
@@ -75,7 +79,12 @@ K_MSGQ_DEFINE(relay_queue, sizeof(struct lab_rx), 32, 4);
 K_MSGQ_DEFINE(blink_queue, 2, 16, 1);
 static const struct device *const watchdog = DEVICE_DT_GET(DT_NODELABEL(iwdg));
 static int watchdog_channel;
+#if LAB_FINAL_DEMO
+static atomic_t servo_current_da = ATOMIC_INIT(CURRENT_UNKNOWN);
+#endif
+#if !(LAB_FINAL_DEMO && LAB_NODE_ID == 3)
 static int32_t simulated_speed;
+#endif
 static int32_t duty;
 static int32_t integral;
 static int32_t previous_error;
@@ -498,7 +507,18 @@ static void output_task(void *a, void *b, void *c)
 				previous_error = 0;
 			}
 			lab_io_set(LAB_DIR, braking);
-			(void)lab_io_pwm(MOTOR_PERIOD_NS, MOTOR_PERIOD_NS * duty / 1000);
+#if !(LAB_FINAL_DEMO && LAB_NODE_ID == 3)
+			uint32_t pulse_ns = MOTOR_PERIOD_NS * duty / 1000;
+#endif
+#if LAB_FINAL_DEMO && LAB_NODE_ID == 3
+			if (braking || !s.command.throttle) {
+				(void)wheels_stop(MOTOR_PERIOD_NS);
+			}
+#elif LAB_CAR_OUTPUTS
+			(void)lab_io_motors(MOTOR_PERIOD_NS, pulse_ns, pulse_ns);
+#else
+			(void)lab_io_pwm(MOTOR_PERIOD_NS, pulse_ns);
+#endif
 		}
 		lab_io_set(LAB_ERR, s.error);
 		k_mutex_unlock(&output_lock);
@@ -712,6 +732,17 @@ static void pid_task(void *a, void *b, void *c)
 
 		next += LAB_PID_MS;
 		uint32_t start = begin(PID);
+#if LAB_FINAL_DEMO && LAB_NODE_ID == 3
+		k_mutex_lock(&output_lock, K_FOREVER);
+		struct shared_state current = snapshot();
+		bool drive = current.have_ctrl && !current.error && !current.local_fail &&
+			!current.command.brake && k_uptime_get() - current.ctrl_at < LAB_TIMEOUT_MS;
+		int rc = wheels_update(drive ? current.command.throttle : 0, MOTOR_PERIOD_NS);
+		k_mutex_unlock(&output_lock);
+		if (rc && !current.local_fail) {
+			fail(LAB_IO);
+		}
+#else
 		struct shared_state s = snapshot();
 		k_mutex_lock(&output_lock, K_FOREVER);
 
@@ -734,9 +765,13 @@ static void pid_task(void *a, void *b, void *c)
 			integral = sum;
 			previous_error = error;
 			duty = candidate;
+			/* Physical outputs follow the pedal directly without encoder feedback. */
+#if !LAB_CAR_OUTPUTS
 			(void)lab_io_pwm(MOTOR_PERIOD_NS, MOTOR_PERIOD_NS * duty / 1000);
+#endif
 		}
 		k_mutex_unlock(&output_lock);
+#endif
 		finish(PID, start);
 		k_sleep(K_TIMEOUT_ABS_MS(next));
 		if (k_uptime_get() > next + LAB_PID_MS) {
@@ -756,7 +791,9 @@ static void tx_task(void *a, void *b, void *c)
 	enum task_id id = (enum task_id)(uintptr_t)a;
 	int period = (int)(uintptr_t)b;
 	int64_t next = k_uptime_get();
+#if !LAB_FINAL_DEMO
 	uint8_t counter = 0;
+#endif
 	while (true) {
 
 		next += period;
@@ -778,9 +815,32 @@ static void tx_task(void *a, void *b, void *c)
 				(void)raft_ref_tx();
 				data[1] = s.error;
 				data[2] = (!s.degraded[0]) | ((!s.degraded[1]) << 1);
+#if LAB_FINAL_DEMO
+				data[7] = 0xa5;
+#if LAB_NODE_ID == 3
+				data[3] = wheel_speed_code(0);
+				data[4] = wheel_speed_code(1);
+				data[5] = feedback_current_da(0);
+				data[6] = feedback_current_da(1);
+#else
+				int8_t current = feedback_current_da(0);
+				atomic_set(&servo_current_da, current);
+				data[3] = current;
+#endif
+#endif
 				lab_can_send(LAB_HB1 + LAB_NODE_ID - 1, data);
 			} else {
+#if LAB_FINAL_DEMO
+				int current = atomic_get(&servo_current_da);
+				int magnitude = current == CURRENT_UNKNOWN ? 0 :
+					CLAMP((abs(current) - 2) * 2, 0, 25);
+				if (!s.error && k_uptime_get() - s.ctrl_at < LAB_TIMEOUT_MS &&
+				    abs(s.command.steer) > 33) {
+					data[1] = s.command.steer > 0 ? -magnitude : magnitude;
+				}
+#else
 				data[1] = counter++;
+#endif
 				lab_can_send(LAB_FORCE, data);
 			}
 		}
@@ -1064,11 +1124,27 @@ int lab_tasks_start(void)
 	raft_agent_init();
 	lab_io_set(LAB_ERR, true);
 	lab_io_set(LAB_DIR, LAB_NODE_ID == 3);
+#if LAB_CAR_OUTPUTS
+	rc = lab_io_motors(MOTOR_PERIOD_NS, 0, 0);
+#else
 	rc = lab_io_pwm(LAB_NODE_ID == 2 ? SERVO_PERIOD_NS : MOTOR_PERIOD_NS,
 		LAB_NODE_ID == 2 ? 1500000 : 0);
+#endif
 	if (rc != 0) {
 		return rc;
 	}
+#if LAB_FINAL_DEMO
+	rc = feedback_adc_init();
+#if LAB_NODE_ID == 3
+	if (!rc) {
+		rc = wheels_init();
+	}
+#endif
+	if (rc) {
+		printk("Feedback initialization failed: %d\n", rc);
+		return rc;
+	}
+#endif
 	/* Before the transport: the receive callback timestamps from this counter. */
 	rc = pps_init();
 	if (rc != 0) {

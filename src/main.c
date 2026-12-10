@@ -42,7 +42,12 @@ static void banner(void)
 int main(void)
 {
 	banner();
-	printk("NO physical actuators: simulated PID, dummy FORCE\n");
+#if LAB_FINAL_DEMO
+	printk("Final demo: %s\n", LAB_NODE_ID == 3 ?
+	       "rear encoders and closed-loop motor PWM" : "steering servo and force feedback");
+#else
+	printk("Lab 5 checkoff build\n");
+#endif
 #if LAB_PIN_SELFTEST
 	printk("pin walk: LEADER, SYNC, REF_RX, HZ, PPS at %d ms, twice\n",
 	       SELFTEST_STEP_MS);

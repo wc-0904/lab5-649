@@ -60,6 +60,11 @@ static void button_isr(const struct device *dev, struct gpio_callback *cb, uint3
  */
 int lab_io_init(void (*button_callback)(void))
 {
+#if LAB_CAR_OUTPUTS
+	if (!device_is_ready(DEVICE_DT_GET(DT_NODELABEL(pwm3)))) {
+		return -ENODEV;
+	}
+#endif
 	if (!device_is_ready(pwm) || !gpio_is_ready_dt(&button)) {
 		return -ENODEV;
 	}
@@ -126,6 +131,24 @@ int lab_io_pwm(uint32_t period_ns, uint32_t pulse_ns)
 	lab_io_toggle(LAB_PWM_SET);
 	return rc;
 }
+
+#if LAB_CAR_OUTPUTS
+int lab_io_motors(uint32_t period_ns, uint32_t right_ns, uint32_t left_ns)
+{
+	const struct device *left_pwm = DEVICE_DT_GET(DT_NODELABEL(pwm3));
+	int rc = pwm_set(pwm, 2, period_ns, right_ns, 0);
+	if (rc == 0) {
+		rc = pwm_set(left_pwm, 1, period_ns, left_ns, 0);
+	}
+	if (rc != 0) {
+		atomic_set(&io_error, 1);
+		(void)pwm_set(pwm, 2, period_ns, 0, 0);
+		(void)pwm_set(left_pwm, 1, period_ns, 0, 0);
+	}
+	lab_io_toggle(LAB_PWM_SET);
+	return rc;
+}
+#endif
 
 /** @brief Walk the Lab 5 outputs one at a time so each can be identified.
  * @param step_ms Time each pin stays high, in milliseconds.

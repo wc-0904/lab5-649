@@ -1,0 +1,33 @@
+#include <zephyr/dt-bindings/adc/adc.h>
+/ {
+	zephyr,user {
+		io-channels = <&adc1 9>, <&adc1 4>;
+	};
+
+	encoders {
+		compatible = "lab,quadrature-encoders";
+		left-gpios = <&gpioa 8 GPIO_PULL_DOWN>, <&gpioa 9 GPIO_PULL_DOWN>;
+		right-gpios = <&gpioa 11 GPIO_PULL_DOWN>, <&gpioa 12 GPIO_PULL_DOWN>;
+	};
+};
+&adc1 {
+	status = "okay";
+	pinctrl-0 = <&adc1_in9_pb1 &adc1_in4_pa4>;
+	pinctrl-names = "default";
+	#address-cells = <1>;
+	#size-cells = <0>;
+	channel@9 {
+		reg = <9>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>;
+		zephyr,resolution = <12>;
+	};
+	channel@4 {
+		reg = <4>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_MAX>;
+		zephyr,resolution = <12>;
+	};
+};

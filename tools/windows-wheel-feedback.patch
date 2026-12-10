@@ -1,0 +1,47 @@
+--- a/proxy_gui.py
++++ b/proxy_gui.py
+@@ -23,4 +23,6 @@
+     def __init__(self):
+         super().__init__()
++        self.feedback_at = 0.0
++        self.feedback_active = False
+ 
+         self.update_timer = QtCore.QTimer()
+@@ -117,14 +119,19 @@
+         self.brake_angle.setValue(state.lRz)
+ 
+-        try:
+-            force_byte = self.receive_socket.recvfrom(10)[0]
+-            force = int.from_bytes(force_byte, 'little', signed=True)
+-            print("Received | (Pkt {}) : {}".format(self.receive_ctr, force))
+-            self.receive_ctr += 1
+-            lsw.play_constant_force(0, int(force))
+-
+-        except socket.error as e:
+-            print("No data")
+-            
++        newest = None
++        while True:
++            try:
++                payload, peer = self.receive_socket.recvfrom(10)
++            except BlockingIOError:
++                break
++            if peer[0] == REMOTE_HOST and len(payload) == 1:
++                newest = int.from_bytes(payload, "little", signed=True)
++        if newest is not None:
++            self.feedback_at = time.monotonic()
++            self.feedback_active = bool(newest)
++            lsw.play_constant_force(0, max(-25, min(25, newest)))
++        elif self.feedback_active and time.monotonic() - self.feedback_at >= 0.2:
++            lsw.stop_constant_force(0)
++            self.feedback_active = False
+ 
+     def toggle_feedback(self):
+@@ -136,4 +143,7 @@
+     def stop(self):
+         print('disconnecting')
++        if self.feedback_active:
++            lsw.stop_constant_force(0)
++            self.feedback_active = False
+         lsw.shutdown()
+         self.update_timer.stop()

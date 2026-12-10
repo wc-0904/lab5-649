@@ -152,6 +152,10 @@ class Cockpit:
         self.next_edge = time.monotonic()
         self.button_previous = 0
         self.recovery_press = None
+        self.force_at = self.servo_at = self.drive_at = float("-inf")
+        self.next_feedback = self.next_wheel_report = 0.0
+        self.drive_feedback = None
+        self.servo_current = None
         self.force = 0
         self.remote = None
         self.samples = []
@@ -422,17 +426,47 @@ class Cockpit:
         if self.dedup.duplicate(can_id, data, bus, now):
             return
         self.forward(can_id, data, bus)
+        if can_id in (HB2, HB3) and data[7] == 0xa5:
+            if can_id == HB2:
+                self.servo_at = now
+                self.servo_current = struct.unpack_from("b", data, 3)[0]
+            else:
+                self.drive_at = now
+                self.drive_feedback = struct.unpack_from("bbbb", data, 3)
         if can_id in FAULT_IDS:
             self.fault_at[data[1] - 1] = now
             self.error = True
         elif can_id == FORCE:
             self.force = struct.unpack("b", data[1:2])[0]
-            if self.remote and self.args.force_port:
-                # Optional diagnostic feedback: one signed byte to explicit port.
-                try:
-                    self.udp.sendto(data[1:2], (self.remote[0], self.args.force_port))
-                except OSError:
-                    pass
+            self.force_at = now
+
+    def wheel_feedback(self, now):
+        if now < self.next_feedback:
+            return
+        self.next_feedback = now + .050
+        fresh = (not self.error and now - self.last_udp < .060 and
+                 now - self.servo_at < .100 and now - self.force_at < .120 and
+                 self.servo_current != -128)
+        force = max(-25, min(25, self.force)) if fresh else 0
+        self.send_wheel_force(force)
+        if self.drive_feedback is not None and now >= self.next_wheel_report:
+            self.next_wheel_report = now + .5
+            left, right, il, ir = self.drive_feedback
+
+            def amps(raw):
+                return "n/a" if raw in (None, -128) else f"{raw / 10:.1f}"
+
+            rear = (f"rpm L/R={2*left}/{2*right} amps L/R={amps(il)}/{amps(ir)}"
+                    if now - self.drive_at < .1 else "rear=stale")
+            servo = self.servo_current if now - self.servo_at < .1 else None
+            print(f"feedback: {rear} servo_A={amps(servo)} force={force}")
+
+    def send_wheel_force(self, force):
+        if self.remote and self.args.force_port:
+            try:
+                self.udp.sendto(struct.pack("b", force), (self.remote[0], self.args.force_port))
+            except OSError:
+                pass
 
     def monitor(self, now):
         """20 ms health poll; single-bus degradation does not imply zone failure."""
@@ -533,6 +567,7 @@ class Cockpit:
                         health = int(not self.degraded[0]) | (int(not self.degraded[1]) << 1)
                         self.send(HB1, bytes((int(self.error), health)))
                     next_hb = now + .020
+                self.wheel_feedback(now)
                 self.blink_tx(now)
                 if not self.local_fail:
                     hearing = any(now - t < ISOLATION_WINDOW for t in self.last_rx)
@@ -558,6 +593,7 @@ class Cockpit:
             self.pps.close()
             self.pins.close()
             self.selector.close()
+            self.send_wheel_force(0)
             for sock in [*self.can, self.udp]:
                 sock.close()
             if self.args.csv:
@@ -579,7 +615,7 @@ class Cockpit:
                           "and a smaller spread.")
             print(self.agent.summary())
             print(f"CAN send errors A/B={self.send_errors}; malformed={self.bad_frames}; "
-                  f"sample overflow={self.sample_overflow}; dummy force={self.force}; relayed A/B={self.forwarded}")
+                  f"sample overflow={self.sample_overflow}; force={self.force}; relayed A/B={self.forwarded}")
             print("These are observed elapsed times, not hard WCET or wire completion bounds.")
 
 
@@ -595,7 +631,7 @@ def main():
     parser.add_argument("--no-pps", action="store_true",
                         help="leave the PPS pin alone; the thread asks for SCHED_FIFO")
     parser.add_argument("--inject-invalid", action="store_true", help="next CTRL throttle=101, valid CRC")
-    parser.add_argument("--force-port", type=int, help="optional one-byte dummy FORCE reply UDP port")
+    parser.add_argument("--force-port", type=int, default=8001, help="wheel feedback UDP port (0 disables)")
     args = parser.parse_args()
     if args.duration < 0:
         parser.error("duration must be nonnegative")

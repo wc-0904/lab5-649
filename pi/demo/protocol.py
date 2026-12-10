@@ -135,7 +135,11 @@ def valid(can_id, data):
     if can_id in FAULT_IDS:
         return 1 <= data[1] <= 3 and 1 <= data[2] <= 4 and not any(data[3:])
     if can_id in (HB1, HB2, HB3):
-        return data[1] <= 1 and data[2] <= 3 and not any(data[3:])
+        if data[1] > 1 or data[2] > 3:
+            return False
+        if data[7] == 0xa5 and can_id in (HB2, HB3):
+            return can_id == HB3 or not any(data[4:7])
+        return not any(data[3:])
     if can_id == BLINK:
         return data[1] <= 3 and data[2] <= 1 and not any(data[3:])
     return not any(data[2:])

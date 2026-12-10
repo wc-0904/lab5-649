@@ -78,6 +78,12 @@ bool lab_valid(uint32_t id, const uint8_t data[8])
 			return false;
 		}
 	} else if (id >= LAB_HB1 && id <= LAB_HB3) {
+		if (data[7] == 0xa5 && (id == LAB_HB2 || id == LAB_HB3)) {
+			if (id == LAB_HB2 && (data[4] || data[5] || data[6])) {
+				return false;
+			}
+			first_reserved = 8;
+		}
 		if (data[1] > 1 || data[2] > 3) {
 			return false;
 		}

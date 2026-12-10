@@ -40,6 +40,10 @@ void lab_io_toggle(enum lab_pin pin);
  * @return Driver result.
  */
 int lab_io_pwm(uint32_t period_ns, uint32_t pulse_ns);
+#if LAB_CAR_OUTPUTS
+/** @brief Drive right PA1 and left PB4 using independently set pulse widths. */
+int lab_io_motors(uint32_t period_ns, uint32_t right_ns, uint32_t left_ns);
+#endif
 /** @brief Walk the Lab 5 outputs one at a time so each can be identified.
  *
  * Blocking, intended for boot before the task set starts. Configures the Lab 5
