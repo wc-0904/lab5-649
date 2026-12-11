@@ -330,6 +330,7 @@ class Cockpit:
                 return
         self.last_wheel_sequence = sequence
         self.last_udp = now
+        self.command = (steer, throttle, brake)
         self.remote = remote
         if buttons & 8 and not self.button_previous & 8:
             self.test_press(now)
@@ -449,6 +450,11 @@ class Cockpit:
                  self.servo_current != -128)
         force = max(-25, min(25, self.force)) if fresh else 0
         self.send_wheel_force(force)
+        if self.args.demo_status:
+            if now >= self.next_wheel_report:
+                self.next_wheel_report = now + .25
+                print(self.demo_status(now, force))
+            return
         if self.drive_feedback is not None and now >= self.next_wheel_report:
             self.next_wheel_report = now + .5
             left, right, il, ir = self.drive_feedback
@@ -460,6 +466,30 @@ class Cockpit:
                     if now - self.drive_at < .1 else "rear=stale")
             servo = self.servo_current if now - self.servo_at < .1 else None
             print(f"feedback: {rear} servo_A={amps(servo)} force={force}")
+
+    def demo_status(self, now, force):
+        """Plain text for capture and for the optional pinned-terminal viewer."""
+        wheel = "wheel input stale"
+        servo = "servo request --"
+        if self.command is not None and now - self.last_udp < .060:
+            steer, throttle, brake = self.command
+            wheel = f"wheel {steer * .45:+.0f}deg  throttle {throttle}%  brake {brake}%"
+            servo = f"servo request {1500 + steer * .5:.1f}us"
+
+        def amps(raw):
+            return "--" if raw in (None, -128) else f"{raw / 10:.1f}"
+
+        rear = "rear L/R --/-- RPM  --/-- A"
+        if self.drive_feedback is not None and now - self.drive_at < .100:
+            left, right, il, ir = self.drive_feedback
+            rear = f"rear L/R {2*left}/{2*right} RPM  {amps(il)}/{amps(ir)} A"
+        current = self.servo_current if now - self.servo_at < .100 else None
+        force_text = f"{force:+d}%" if self.args.force_port else "off"
+        blink = "HAZARD" if self.error else ("OFF", "LEFT", "RIGHT", "BOTH")[self.desired_blink]
+        leader = self.cluster["nodes"][self.agent.leader - 1] if self.agent.leader else "unknown"
+        return (f"status: {wheel} | {rear} | {servo}  {amps(current)} A  force cmd {force_text}"
+                f" | blink request {blink}  Pi {'ERROR' if self.error else 'OK'}"
+                f" | Raft leader {leader}  term {self.agent.term}  commit {self.agent.commit_index}")
 
     def send_wheel_force(self, force):
         if self.remote and self.args.force_port:
@@ -632,6 +662,8 @@ def main():
                         help="leave the PPS pin alone; the thread asks for SCHED_FIFO")
     parser.add_argument("--inject-invalid", action="store_true", help="next CTRL throttle=101, valid CRC")
     parser.add_argument("--force-port", type=int, default=8001, help="wheel feedback UDP port (0 disables)")
+    parser.add_argument("--demo-status", action="store_true",
+                        help="print dashboard telemetry four times per second")
     args = parser.parse_args()
     if args.duration < 0:
         parser.error("duration must be nonnegative")
