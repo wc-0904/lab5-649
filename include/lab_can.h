@@ -22,6 +22,7 @@ struct lab_rx {
 /** @brief Initialize both normal-mode controllers and catalog filters.
  * @return Zero or initialization failure; starts independent TX workers.
  */
+void lab_can_set_silent(bool value);
 int lab_can_init(void);
 /** @brief Take a queued frame from the RX worker callbacks.
  * @param rx Destination.

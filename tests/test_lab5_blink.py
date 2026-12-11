@@ -116,8 +116,11 @@ class CockpitPhaseTests(unittest.TestCase):
         from unittest.mock import Mock
         app = Cockpit.__new__(Cockpit)
         app.agent = Mock()
+        app.blink_origin = 300000
         app.agent.global_us.return_value = 300000
         app.error = False
+        self.assertTrue(app.blink_phase())
+        app.agent.global_us.return_value += 500000
         self.assertFalse(app.blink_phase())
         app.error = True
         self.assertTrue(app.blink_phase())

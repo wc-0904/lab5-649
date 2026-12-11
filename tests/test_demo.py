@@ -4,7 +4,7 @@ from pathlib import Path
 import struct
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi" / "demo"))
 from protocol import CTRL, FAULT, HB1, HB2, HB3, BLINK, FORCE, crc8, payload, valid, decode_wheel, Dedup, CAN_FRAME, CATALOG, origin
@@ -173,6 +173,15 @@ class ClientBootstrapTests(unittest.TestCase):
         """
         app = Cockpit.__new__(Cockpit)
         app.pins = Mock()
+        app.plan = None
+        app.error = True
+        app.ready = False
+        app.peer_ready = [True] * 3
+        app.peer_waiting = [False] * 3
+        app.last_udp = 1
+        clock = patch("cockpit.time.monotonic", return_value=1)
+        clock.start()
+        self.addCleanup(clock.stop)
         app.heartbeat = [[float("-inf")] * 2 for _ in range(3)]
         app.fault_at = [float("-inf")] * 3
         app.local_fail = False
@@ -235,6 +244,15 @@ class StateTests(unittest.TestCase):
                               lambda can_id, data: None)
         # receive() records first sight of a peer, so the set must exist.
         app.seen_nodes = {1}
+        app.plan = None
+        app.error = True
+        app.ready = False
+        app.peer_ready = [True] * 3
+        app.peer_waiting = [False] * 3
+        app.last_udp = 1
+        clock = patch("cockpit.time.monotonic", return_value=1)
+        clock.start()
+        self.addCleanup(clock.stop)
         app.heartbeat = [[float("-inf")] * 2 for _ in range(3)]
         app.fault_at = [float("-inf")] * 3
         app.local_fail = False
@@ -246,6 +264,7 @@ class StateTests(unittest.TestCase):
         app.send_errors = [0, 0]
         app.last_rx = [float("-inf"), float("-inf")]
         app.can = [Mock(), Mock()]
+        app.last_test_press = float("-inf")
         app.recovery_press = None
         app.last_fault = float("-inf")
         app.sequence = {can_id: 0 for can_id in CATALOG}
@@ -257,7 +276,7 @@ class StateTests(unittest.TestCase):
         app.test_press(1)
         self.assertTrue(app.local_fail)
         app.fault(2, 1.1)
-        app.send.assert_called_once_with(FAULT, bytes((1, 1)))
+        app.send.assert_not_called()
         app.test_press(2)
         app.test_press(2.501)  # Too late; starts another pair.
         self.assertTrue(app.local_fail)
@@ -267,7 +286,7 @@ class StateTests(unittest.TestCase):
         self.assertTrue(app.error)
         app.test_press(3)
         self.assertTrue(app.local_fail)
-        self.assertEqual(app.send.call_count, 2)
+        app.send.assert_not_called()
 
     def test_cmd_marker_after_first_write_before_second(self):
         app = self.cockpit()
@@ -300,6 +319,10 @@ class StateTests(unittest.TestCase):
         app.monitor(1)
         self.assertTrue(app.error)
         app.heartbeat[1][0] = app.heartbeat[2][0] = 1
+        app.agent.global_us = Mock(return_value=1000000)
+        app.monitor(1.001)
+        self.assertTrue(app.error)
+        app.agent.global_us.return_value += 80000
         app.monitor(1.001)
         self.assertFalse(app.error)
         self.assertEqual(app.degraded, [False, True])
@@ -348,7 +371,53 @@ class StateTests(unittest.TestCase):
         app.monitor(1.002)
         self.assertTrue(app.error)
         app.heartbeat[1][0] = 1.003
+        app.agent.global_us = Mock(return_value=1000000)
         app.monitor(1.004)
+        self.assertTrue(app.error)
+        app.agent.global_us.return_value += 80000
+        app.monitor(1.004)
+        self.assertFalse(app.error)
+
+    def test_application_and_raft_writes_muted_after_udp_timeout(self):
+        app = self.cockpit()
+        app.last_udp = .89
+        app.send(BLINK)
+        app.send_lab5(0x040, bytes(8))
+        for bus in app.can:
+            bus.send.assert_not_called()
+        app.last_udp = .99
+        app.send(BLINK)
+        for bus in app.can:
+            bus.send.assert_called_once()
+
+    def test_follower_requires_current_leader_term_and_all_ready_at_epoch(self):
+        app = self.cockpit()
+        app.agent = Mock()
+        app.agent.is_leader.return_value = False
+        app.agent.refs_received = 1
+        app.agent.last_ref = 1
+        app.agent.election_base_ms = 100
+        app.agent.net.failure_mode = False
+        app.agent.leader, app.agent.term = 2, 7
+        app.agent.global_us.return_value = 1000000
+        app.heartbeat[1][0] = app.heartbeat[2][0] = 1.
+        app.monitor(1.)
+        self.assertTrue(app.ready and app.error)
+        app.receive_lab5(0x05b, struct.pack("<II", 7, 1080), 1.)
+        app.receive_lab5(0x05a, struct.pack("<II", 6, 1080), 1.)
+        self.assertIsNone(app.plan)
+        app.receive_lab5(0x05a, struct.pack("<II", 7, 1080), 1.)
+        self.assertIsNotNone(app.plan)
+        app.peer_ready[2] = False
+        app.monitor(1.01)
+        self.assertTrue(app.error)
+        self.assertIsNone(app.plan)
+        app.peer_ready[2] = True
+        app.receive_lab5(0x05a, struct.pack("<II", 7, 1080), 1.02)
+        app.agent.global_us.return_value = 1080000
+        app.last_udp = app.agent.last_ref = 1.08
+        app.heartbeat[1][0] = app.heartbeat[2][0] = 1.08
+        app.monitor(1.08)
         self.assertFalse(app.error)
 
     def test_send_failure_does_not_skip_other_bus(self):

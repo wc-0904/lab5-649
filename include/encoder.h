@@ -18,6 +18,7 @@ enum encoder_side {
 
 struct encoder_snapshot {
 	int64_t counts[ENCODER_COUNT];
+	uint32_t transitions[ENCODER_COUNT];
 	uint32_t invalid_transitions[ENCODER_COUNT];
 	uint32_t read_errors;
 	int64_t timestamp_ms;

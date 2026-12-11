@@ -49,7 +49,10 @@ struct shared_state {
 	int64_t heartbeat[3][2];
 	bool seen[3][2];
 	bool have_ctrl;
-	bool local_fail;
+	bool ready, peer_ready[3], peer_waiting[3], planned;
+	uint32_t plan_term, epoch;
+	int plan_leader;
+	bool local_fail, motor_fault;
 	bool remote_fail[3];
 	int64_t fault_at[3];
 	bool error;
@@ -76,7 +79,7 @@ K_MUTEX_DEFINE(output_lock);
 /** @brief Relay queue holds a bounded catalog burst; dispatch never waits. */
 K_MSGQ_DEFINE(relay_queue, sizeof(struct lab_rx), 32, 4);
 /** @brief Ordered normal blink commands; overflow becomes a latched local failure. */
-K_MSGQ_DEFINE(blink_queue, 2, 16, 1);
+K_MSGQ_DEFINE(blink_queue, 6, 16, 1);
 static const struct device *const watchdog = DEVICE_DT_GET(DT_NODELABEL(iwdg));
 static int watchdog_channel;
 #if LAB_FINAL_DEMO
@@ -144,6 +147,8 @@ static void fail(enum lab_reason reason)
 	}
 	state.local_fail = true;
 
+	state.ready = false;
+	state.planned = false;
 	state.error = true;
 	state.version++;
 	k_spin_unlock(&state_lock, key);
@@ -329,6 +334,26 @@ static void dispatch_task(void *a, void *b, void *c)
 			finish(DISPATCH, start);
 			continue;
 		}
+		if (id > LAB5_RECOVERY_BASE && id <= LAB5_RECOVERY_BASE + LAB5_CFG_N) {
+			uint32_t term, epoch;
+			memcpy(&term, rx.frame.data, 4);
+			memcpy(&epoch, rx.frame.data + 4, 4);
+			int leader = raft_leader();
+			uint32_t current = time_sync_global_us(pps_now()) / 1000U;
+			if (rx.frame.dlc == 8 && !rx.frame.flags && id == LAB5_RECOVERY_BASE + leader &&
+			    term == raft_term() && epoch - current <= 120U && epoch != current) {
+				k_spinlock_key_t key = k_spin_lock(&state_lock);
+				if (state.ready && state.error) {
+					state.planned = true;
+					state.plan_leader = leader;
+					state.plan_term = term;
+					state.epoch = epoch;
+				}
+				k_spin_unlock(&state_lock, key);
+			}
+			finish(DISPATCH, start);
+			continue;
+		}
 		if (id == LAB5_APPEND) {
 			raft_on_append(rx.frame.data);
 			finish(DISPATCH, start);
@@ -393,6 +418,8 @@ static void dispatch_task(void *a, void *b, void *c)
 			state.heartbeat[peer][rx.bus] = rx.time_ms;
 
 			state.seen[peer][rx.bus] = true;
+			state.peer_ready[peer] = rx.frame.data[2] & LAB_READY_FLAG;
+			state.peer_waiting[peer] = rx.frame.data[1];
 			k_spin_unlock(&state_lock, key);
 			/* After the unlock: the agent has its own lock, never nested. */
 			raft_heard_from(peer + 1, rx.time_ms);
@@ -439,6 +466,8 @@ static void dispatch_task(void *a, void *b, void *c)
 			state.remote_fail[rx.frame.data[1] - 1] = true;
 
 			state.fault_at[rx.frame.data[1] - 1] = rx.time_ms;
+			state.ready = false;
+			state.planned = false;
 			state.error = true;
 			state.version++;
 			k_spin_unlock(&state_lock, key);
@@ -496,8 +525,12 @@ static void output_task(void *a, void *b, void *c)
 		struct shared_state s = snapshot();
 		if (LAB_NODE_ID == 2) {
 
-			uint32_t pulse = 1500000 + (s.error ? 0 : s.command.steer * 500);
-			(void)lab_io_pwm(SERVO_PERIOD_NS, pulse);
+			if (s.have_ctrl && !s.local_fail && !s.remote_fail[0] &&
+			    k_uptime_get() - s.ctrl_at < LAB_TIMEOUT_MS &&
+			    (s.seen[0][0] || s.seen[0][1]) &&
+			    k_uptime_get() - MAX(s.heartbeat[0][0], s.heartbeat[0][1]) < LAB_TIMEOUT_MS) {
+				(void)lab_io_pwm(SERVO_PERIOD_NS, 1500000 + s.command.steer * 500);
+			}
 		} else {
 			bool braking = s.error || s.command.brake > 0;
 			duty = braking ? 0 : s.command.throttle * 10;
@@ -599,7 +632,7 @@ static void blink_task(void *a, void *b, void *c)
 	ARG_UNUSED(a);
 	ARG_UNUSED(b);
 	ARG_UNUSED(c);
-	uint8_t value[2] = {0};
+	uint8_t value[6] = {0};
 
 	while (true) {
 		uint32_t start = begin(BLINK);
@@ -611,13 +644,21 @@ static void blink_task(void *a, void *b, void *c)
 		 * about cockpit liveness when booting with a random leader.
 		 */
 		uint32_t half_us = s.error ?
-			(raft_failure_mode() ? HAZARD_FAST_HALF_US : HAZARD_HALF_US) :
+			(!LAB_FINAL_DEMO && raft_failure_mode() ? HAZARD_FAST_HALF_US : HAZARD_HALF_US) :
 			BLINK_HALF_US;
-		bool phase = blink_phase(clock_us, half_us);
+
 
 		while (k_msgq_get(&blink_queue, value, K_NO_WAIT) == 0) {
 			/* Direction only. The phase is the clock's, not the Pi's. */
 		}
+		if (s.error) {
+			value[0] = 0;
+		} else {
+			uint32_t offset;
+			memcpy(&offset, value + 2, sizeof(offset));
+			clock_us = clock_us % 1000000U + 1500000U - offset;
+		}
+		bool phase = blink_phase(clock_us, half_us);
 		if (s.error) {
 			/* Hazard: both sides together, and HZ marks the phase. */
 			lab_io_set(LAB_LEFT, phase);
@@ -684,6 +725,7 @@ static void test_task(void *a, void *b, void *c)
 			} else if (recovery_press >= 0 && pressed - recovery_press <= 500) {
 				k_spinlock_key_t key = k_spin_lock(&state_lock);
 				state.local_fail = false;
+				lab_can_set_silent(false);
 				/* HB_MON clears error only with fresh CTRL and peer heartbeats. */
 				state.version++;
 				k_spin_unlock(&state_lock, key);
@@ -694,10 +736,15 @@ static void test_task(void *a, void *b, void *c)
 			}
 		}
 		if (reason != 0) {
+			if (reason == LAB_TEST) {
+				lab_can_set_silent(true);
+			}
 
 			k_spinlock_key_t key = k_spin_lock(&state_lock);
 			state.local_fail = true;
 
+			state.ready = false;
+			state.planned = false;
 			state.error = true;
 			state.version++;
 			k_spin_unlock(&state_lock, key);
@@ -709,7 +756,9 @@ static void test_task(void *a, void *b, void *c)
 				k_msleep((int32_t)remaining);
 			}
 			uint8_t data[8] = {0, LAB_NODE_ID, reason};
-			lab_can_send(LAB_FAULT, data);
+			if (reason != LAB_TEST) {
+				lab_can_send(LAB_FAULT, data);
+			}
 
 			last_send = k_uptime_get();
 		}
@@ -727,6 +776,9 @@ static void pid_task(void *a, void *b, void *c)
 	ARG_UNUSED(a);
 	ARG_UNUSED(b);
 	ARG_UNUSED(c);
+#if LAB_FINAL_DEMO && LAB_NODE_ID == 3
+	int64_t safe_since = -1;
+#endif
 	int64_t next = k_uptime_get();
 	while (true) {
 
@@ -739,7 +791,38 @@ static void pid_task(void *a, void *b, void *c)
 			!current.command.brake && k_uptime_get() - current.ctrl_at < LAB_TIMEOUT_MS;
 		int rc = wheels_update(drive ? current.command.throttle : 0, MOTOR_PERIOD_NS);
 		k_mutex_unlock(&output_lock);
-		if (rc && !current.local_fail) {
+		if (rc == -ERANGE) {
+			safe_since = -1;
+			k_spinlock_key_t key = k_spin_lock(&state_lock);
+			bool first = !state.motor_fault;
+			state.motor_fault = true;
+			state.ready = state.planned = false;
+			state.error = true;
+			k_spin_unlock(&state_lock, key);
+			if (first) {
+				uint8_t data[8] = {0, LAB_NODE_ID, LAB_IO};
+				lab_can_send(LAB_FAULT, data);
+				k_sem_give(&output_event);
+				k_sem_give(&blink_event);
+			}
+		} else if (current.motor_fault && !rc) {
+			int64_t now = k_uptime_get();
+			bool safe = !current.local_fail && current.have_ctrl &&
+				now - current.ctrl_at < LAB_TIMEOUT_MS &&
+				current.command.brake && !current.command.throttle &&
+				abs(wheel_current_code(0)) <= 2 && abs(wheel_current_code(1)) <= 2;
+			if (!safe) {
+				safe_since = -1;
+			} else if (safe_since < 0) {
+				safe_since = now;
+			} else if (now - safe_since >= 500) {
+				k_spinlock_key_t key = k_spin_lock(&state_lock);
+				if (state.version == current.version) {
+					state.motor_fault = false;
+				}
+				k_spin_unlock(&state_lock, key);
+			}
+		} else if (rc && !current.local_fail) {
 			fail(LAB_IO);
 		}
 #else
@@ -814,14 +897,14 @@ static void tx_task(void *a, void *b, void *c)
 				 */
 				(void)raft_ref_tx();
 				data[1] = s.error;
-				data[2] = (!s.degraded[0]) | ((!s.degraded[1]) << 1);
+				data[2] = (!s.degraded[0]) | ((!s.degraded[1]) << 1) | (s.ready ? LAB_READY_FLAG : 0);
 #if LAB_FINAL_DEMO
 				data[7] = 0xa5;
 #if LAB_NODE_ID == 3
 				data[3] = wheel_speed_code(0);
 				data[4] = wheel_speed_code(1);
-				data[5] = feedback_current_da(0);
-				data[6] = feedback_current_da(1);
+				data[5] = wheel_current_code(0);
+				data[6] = wheel_current_code(1);
 #else
 				int8_t current = feedback_current_da(0);
 				atomic_set(&servo_current_da, current);
@@ -914,9 +997,15 @@ static void monitor_task(void *a, void *b, void *c)
 		 * node's own inputs look fine.
 		 */
 		bool failure = raft_failure_mode();
+		int leader = raft_leader();
+		uint32_t term = raft_term();
+		bool master = raft_role() == RAFT_LEADER;
+		bool synced = time_sync_locked() && (master || raft_synced());
+		uint32_t clock = time_sync_global_us(pps_now()) / 1000U;
+		bool peers_ready = true, peer_waiting = false, broadcast = false;
 
 		k_spinlock_key_t key = k_spin_lock(&state_lock);
-		bool error = failure || state.local_fail || !state.have_ctrl ||
+		bool error = failure || state.local_fail || state.motor_fault || !state.have_ctrl ||
 			now - state.ctrl_at >= 60;
 		state.degraded[0] = false;
 
@@ -925,6 +1014,8 @@ static void monitor_task(void *a, void *b, void *c)
 			if (peer == LAB_NODE_ID - 1) {
 				continue;
 			}
+			peers_ready &= state.peer_ready[peer];
+			peer_waiting |= state.peer_waiting[peer];
 			bool fresh[2];
 			for (int bus = 0; bus < 2; bus++) {
 
@@ -940,6 +1031,32 @@ static void monitor_task(void *a, void *b, void *c)
 			}
 			error |= (!fresh[0] && !fresh[1]) || state.remote_fail[peer];
 		}
+		state.ready = !error && synced;
+		error = !state.ready || !peers_ready || state.error;
+		if (!state.ready || !peers_ready || !leader ||
+		    state.plan_leader != leader || state.plan_term != term) {
+			state.planned = false;
+		}
+		if (state.ready && peers_ready && leader) {
+			if (master && !state.planned && (error || peer_waiting)) {
+				state.planned = true;
+				state.plan_term = term;
+				state.plan_leader = leader;
+				state.epoch = clock + 80;
+			}
+			if (state.planned) {
+				int32_t left = (int32_t)(state.epoch - clock);
+				if (left <= 0 || left > 120) {
+					if (left <= 0 && left >= -60) {
+						error = false;
+					}
+					state.planned = false;
+				} else {
+					broadcast = master;
+				}
+			}
+		}
+		uint32_t epoch = state.epoch;
 		bool changed = error != state.error;
 		state.error = error;
 
@@ -950,6 +1067,12 @@ static void monitor_task(void *a, void *b, void *c)
 		bool degraded_b = state.degraded[1];
 		k_spin_unlock(&state_lock, key);
 
+		if (broadcast) {
+			uint8_t data[8];
+			memcpy(data, &term, 4);
+			memcpy(data + 4, &epoch, 4);
+			lab_can_send_lab5(LAB5_RECOVERY_BASE + leader, data);
+		}
 		lab_io_set(LAB_DEG_A, degraded_a);
 		lab_io_set(LAB_DEG_B, degraded_b);
 		lab_io_set(LAB_ERR, error);

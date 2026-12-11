@@ -148,6 +148,13 @@ static bool restart(struct bus_state *bus)
  * @param b Unused.
  * @param c Unused.
  */
+static atomic_t silent;
+
+void lab_can_set_silent(bool value)
+{
+	atomic_set(&silent, value);
+}
+
 static void tx_worker(void *a, void *b, void *c)
 {
 	ARG_UNUSED(b);
@@ -169,6 +176,9 @@ static void tx_worker(void *a, void *b, void *c)
 		}
 		int64_t remaining = TX_AGE_MS - (k_uptime_get() - item.origin);
 
+		if (atomic_get(&silent)) {
+			continue;
+		}
 		if (remaining <= 0) {
 			atomic_inc(&bus->errors);
 			continue;
@@ -204,6 +214,9 @@ static void tx_worker(void *a, void *b, void *c)
  */
 static int enqueue(const struct can_frame *frame, int index, int64_t origin, bool relay)
 {
+	if (atomic_get(&silent)) {
+		return 0;
+	}
 	if (index < 0 || index > 1) {
 		return -EINVAL;
 	}

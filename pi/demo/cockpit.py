@@ -11,7 +11,7 @@ import sys
 import time
 
 from protocol import (APPEND, APPEND_ACK_BASE, CLIENT_REDIRECT as LAB5_CLIENT_REDIRECT,
-                      LAB5_FILTER_ID, LAB5_FILTER_MASK,
+                      LAB5_FILTER_ID, LAB5_FILTER_MASK, RECOVERY_BASE, READY_FLAG,
                       LAB5_RELAY_FLAG, REF, REQ_VOTE_BASE, VOTE_BASE,
                       is_consensus, is_relayed,
                       origin_id, relay_id,
@@ -145,6 +145,11 @@ class Cockpit:
         self.pending_command = None
         self.last_blink = float("-inf")
         self.last_fault = float("-inf")
+        self.blink_origin = 0
+        self.peer_ready = [False] * 3
+        self.peer_waiting = [True] * 3
+        self.ready = False
+        self.plan = None
         self.blink_state = 0
         self.desired_blink = 0
         self.cancel_armed = False
@@ -152,6 +157,7 @@ class Cockpit:
         self.next_edge = time.monotonic()
         self.button_previous = 0
         self.recovery_press = None
+        self.last_test_press = float("-inf")
         self.force_at = self.servo_at = self.drive_at = float("-inf")
         self.next_feedback = self.next_wheel_report = 0.0
         self.drive_feedback = None
@@ -170,6 +176,8 @@ class Cockpit:
 
     def write_bus(self, bus, frame):
         """One nonblocking SocketCAN write; failure never stalls the other bus."""
+        if self.local_fail or time.monotonic() - self.last_udp >= .100:
+            return False
         self.pins.toggle(2 + bus)
         try:
             self.can[bus].send(frame)
@@ -202,6 +210,14 @@ class Cockpit:
             must be compensated separately (TASKS.md D18).
         """
         if self.local_fail:
+            return
+        if RECOVERY_BASE < can_id <= RECOVERY_BASE + 3:
+            term, epoch = struct.unpack("<II", data)
+            leader = can_id - RECOVERY_BASE
+            delta = (epoch - self.agent.global_us() // 1000) & 0xffffffff
+            if (self.error and self.ready and leader == self.agent.leader
+                    and term == self.agent.term and 0 < delta <= 120):
+                self.plan = (leader, term, epoch)
             return
         if LAB5_CLIENT_REDIRECT < can_id <= LAB5_CLIENT_REDIRECT + self.cluster["N"]:
             # The leader's answer to one of this node's own requests.
@@ -292,18 +308,26 @@ class Cockpit:
         if self.local_fail:
             return
         self.recovery_press = None
+        self.pending_command = None
+        self.desired_blink = 0
+        self.cancel_armed = False
+        self.ready = False
+        self.plan = None
+        if reason != 1 and now - self.last_fault >= .020:
+            self.send(FAULT, bytes((1, reason)))
+            self.last_fault = now
         self.local_fail = True
         self.agent.role = FOLLOWER
         self.agent.leader = 0
         self.agent.votes.clear()
         self.agent.last_contact = now
         self.error = True
-        if now - self.last_fault >= .020:
-            self.send(FAULT, bytes((1, reason)))
-            self.last_fault = now
 
     def test_press(self, now):
         """Single press fails; two subsequent presses within 500 ms recover."""
+        if now - self.last_test_press < .050:
+            return
+        self.last_test_press = now
         if not self.local_fail:
             self.fault(1, now)
         elif self.recovery_press is not None and now - self.recovery_press <= .500:
@@ -321,7 +345,9 @@ class Cockpit:
         self.pins.toggle(Pins.UDP)
         try:
             sequence, steer, throttle, brake, buttons = decode_wheel(raw)
-        except ValueError:
+        except ValueError as error:
+            if not self.local_fail:
+                print(f"wheel input rejected: {error}; Pi ERROR latched", flush=True)
             self.fault(2, now)
             return
         if self.last_wheel_sequence is not None and now - self.last_udp < .060:
@@ -335,7 +361,7 @@ class Cockpit:
         if buttons & 8 and not self.button_previous & 8:
             self.test_press(now)
         # Rising edges toggle left/right request; both buttons request hazards.
-        rising = buttons & ~self.button_previous
+        rising = 0 if self.error else buttons & ~self.button_previous
         if rising & 0x30:
             self.cancel_armed = False
         if rising & 0x30 == 0x30:
@@ -419,6 +445,8 @@ class Cockpit:
         if can_id in (HB2, HB3):
             peer = can_id - HB1 + 1
             self.heartbeat[can_id - HB1][bus] = now
+            self.peer_ready[peer - 1] = bool(data[2] & READY_FLAG)
+            self.peer_waiting[peer - 1] = bool(data[1])
             self.agent.heard_from(peer, now)
             if peer not in self.seen_nodes:
                 # First sight of a peer: record it so the graph is not empty.
@@ -436,6 +464,10 @@ class Cockpit:
                 self.drive_feedback = struct.unpack_from("bbbb", data, 3)
         if can_id in FAULT_IDS:
             self.fault_at[data[1] - 1] = now
+            self.plan = None
+            self.ready = False
+            self.desired_blink = 0
+            self.cancel_armed = False
             self.error = True
         elif can_id == FORCE:
             self.force = struct.unpack("b", data[1:2])[0]
@@ -446,7 +478,7 @@ class Cockpit:
             return
         self.next_feedback = now + .050
         fresh = (not self.error and now - self.last_udp < .060 and
-                 now - self.servo_at < .100 and now - self.force_at < .120 and
+                 now - self.servo_at < .100 and now - self.force_at < .100 and
                  self.servo_current != -128)
         force = max(-25, min(25, self.force)) if fresh else 0
         self.send_wheel_force(force)
@@ -504,35 +536,51 @@ class Cockpit:
                          for b in (0, 1)]
         peer_failed = any(now - max(self.heartbeat[p]) >= .060 or
                           max(self.heartbeat[p]) <= self.fault_at[p] for p in (1, 2))
-        self.error = self.local_fail or now - self.last_udp >= .060 or peer_failed
+        synced = self.agent.is_leader() or (self.agent.refs_received and
+                 now - self.agent.last_ref < self.agent.election_base_ms / 1000)
+        self.ready = bool(synced and not self.agent.net.failure_mode and not self.local_fail
+                          and now - self.last_udp < .060 and not peer_failed)
+        if not self.ready or not all(self.peer_ready[1:]):
+            self.error = True
+            self.desired_blink = 0
+            self.cancel_armed = False
+        leader, term = self.agent.leader, self.agent.term
+        if not self.ready or not all(self.peer_ready[1:]) or not leader:
+            self.plan = None
+        else:
+            clock = (self.agent.global_us() // 1000) & 0xffffffff
+            if self.plan and self.plan[:2] != (leader, term):
+                self.plan = None
+            if self.agent.is_leader() and not self.plan and (self.error or any(self.peer_waiting[1:])):
+                self.plan = (leader, term, (clock + 80) & 0xffffffff)
+            if self.plan:
+                epoch = self.plan[2]
+                remaining = (epoch - clock) & 0xffffffff
+                if remaining == 0 or remaining > 0x7fffffff:
+                    if ((clock - epoch) & 0xffffffff) <= 60:
+                        self.error = False
+                    self.plan = None
+                elif remaining > 120:
+                    self.plan = None
+                elif self.agent.is_leader():
+                    self.send_lab5(RECOVERY_BASE + leader, struct.pack("<II", term, epoch))
         for bus in (0, 1):
             self.pins.set(Pins.DEG_A + bus, self.degraded[bus])
         self.show_raft_state()
 
     def blink_tx(self, now):
-        """Announce which lamps are selected; the nodes own the phase.
-
-        From P8 the blink phase is a pure function of global time on every
-        node, so this message no longer carries timing. It carries intent:
-        left, right, both or cancel. The phase byte is still sent because the
-        Lab 3 catalog defines the frame that way and the two endpoints have to
-        agree on the layout, and because it is a useful cross check against the
-        node's own phase when reading a candump.
-
-        A direction change goes out at once rather than waiting for an edge, so
-        left, right and cancel feel immediate at the checkoff.
-
-        :param now: Monotonic time from the caller's loop.
-        """
-        desired = 3 if self.error else self.desired_blink
+        """Give each turn a shared phase origin so its first half-cycle is lit."""
+        desired = 0 if self.error else self.desired_blink
         if now - self.last_blink < .020:
             return
         changed = desired != self.blink_state
         if not changed and now < self.next_edge:
             return
+        if changed and desired:
+            self.blink_origin = self.agent.global_us() % 1000000
         self.blink_state = desired
         self.phase = int(self.blink_phase())
-        self.send(BLINK, bytes((desired, self.phase)))
+        self.send(BLINK, struct.pack("<BBI", desired, self.phase, self.blink_origin))
         self.last_blink = now
         self.next_edge = now + (.250 if self.error else .500)
 
@@ -547,7 +595,10 @@ class Cockpit:
         :return: True for the lit half of the cycle.
         """
         half_us = HAZARD_HALF_US if self.error else BLINK_HALF_US
-        return (self.agent.global_us() // half_us) % 2 == 1
+        clock = self.agent.global_us()
+        if not self.error:
+            clock += BLINK_HALF_US - self.blink_origin
+        return (clock // half_us) % 2 == 1
 
     def pps_report(self, global_us, local_us, error_us):
         """Print the measured global and local clocks for each PPS edge."""
@@ -595,11 +646,11 @@ class Cockpit:
                 if now >= next_hb:
                     if not self.local_fail:
                         health = int(not self.degraded[0]) | (int(not self.degraded[1]) << 1)
-                        self.send(HB1, bytes((int(self.error), health)))
+                        self.send(HB1, bytes((int(self.error), health | (READY_FLAG if self.ready else 0))))
                     next_hb = now + .020
                 self.wheel_feedback(now)
                 self.blink_tx(now)
-                if not self.local_fail:
+                if not self.local_fail and now - self.last_udp < .100:
                     hearing = any(now - t < ISOLATION_WINDOW for t in self.last_rx)
                     if self.agent.election_tick(now, hearing):
                         self.show_raft_state()

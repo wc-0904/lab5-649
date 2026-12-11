@@ -25,7 +25,8 @@ enum lab_node { LAB_NODE_COCKPIT = 1, LAB_NODE_STEERING = 2, LAB_NODE_DRIVETRAIN
  */
 enum lab5_id { LAB5_REF = 0x008, LAB5_APPEND = 0x040, LAB5_APPEND_ACK_BASE = 0x044,
 	LAB5_REQ_VOTE_BASE = 0x048, LAB5_VOTE_BASE = 0x04c,
-	LAB5_CLIENT_REQ_BASE = 0x050, LAB5_CLIENT_REDIRECT = 0x054 };
+	LAB5_CLIENT_REQ_BASE = 0x050, LAB5_CLIENT_REDIRECT = 0x054, LAB5_RECOVERY_BASE = 0x058 };
+#define LAB_READY_FLAG 0x04U
 /* CLIENT_REDIRECT is a per-sender base: replies use 0x055..0x057.
  * Followers and leader can reply together, so they must arbitrate on unique IDs.
  */

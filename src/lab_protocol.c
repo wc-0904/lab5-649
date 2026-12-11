@@ -1,3 +1,4 @@
+#include <string.h>
 /*
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -84,11 +85,14 @@ bool lab_valid(uint32_t id, const uint8_t data[8])
 			}
 			first_reserved = 8;
 		}
-		if (data[1] > 1 || data[2] > 3) {
+		if (data[1] > 1 || data[2] > 7) {
 			return false;
 		}
 	} else if (id == LAB_BLINK) {
-		if (data[1] > 3 || data[2] > 1) {
+		uint32_t offset;
+		memcpy(&offset, data + 3, sizeof(offset));
+		first_reserved = 7;
+		if (data[1] > 3 || data[2] > 1 || offset >= 1000000) {
 			return false;
 		}
 	} else {

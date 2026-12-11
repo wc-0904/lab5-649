@@ -93,6 +93,10 @@ def relay_node(can_id):
     return ((can_id >> LAB5_RELAY_NODE_SHIFT) & LAB5_RELAY_NODE_MASK) + 1
 
 
+RECOVERY_BASE = 0x058
+READY_FLAG = 0x04
+
+
 def is_consensus(can_id):
     """Report whether an identifier falls in the masked consensus range.
 
@@ -135,13 +139,13 @@ def valid(can_id, data):
     if can_id in FAULT_IDS:
         return 1 <= data[1] <= 3 and 1 <= data[2] <= 4 and not any(data[3:])
     if can_id in (HB1, HB2, HB3):
-        if data[1] > 1 or data[2] > 3:
+        if data[1] > 1 or data[2] > 7:
             return False
         if data[7] == 0xa5 and can_id in (HB2, HB3):
             return can_id == HB3 or not any(data[4:7])
         return not any(data[3:])
     if can_id == BLINK:
-        return data[1] <= 3 and data[2] <= 1 and not any(data[3:])
+        return data[1] <= 3 and data[2] <= 1 and data[7] == 0 and int.from_bytes(data[3:7], "little") < 1000000
     return not any(data[2:])
 
 
@@ -156,8 +160,9 @@ def decode_wheel(data):
     sequence = struct.unpack_from("<I", data)[0]
     steer, throttle = struct.unpack_from("<ii", data, 4)
     brake = struct.unpack_from("<i", data, 24)[0]
-    if any(not -32768 <= axis <= 32767 for axis in (steer, throttle, brake)):
-        raise ValueError("wheel axis out of range")
+    for name, axis in (("steer", steer), ("throttle", throttle), ("brake", brake)):
+        if not -32768 <= axis <= 32767:
+            raise ValueError(f"{name}={axis} outside [-32768, 32767]")
     buttons = sum(1 << i for i in range(8) if data[52 + i] & 128)
     steer = round(steer * 1000 / (32768 if steer < 0 else 32767))
     throttle = (32767 - throttle) * 100 // 65535

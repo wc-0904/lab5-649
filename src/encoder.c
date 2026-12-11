@@ -61,7 +61,8 @@ static void on_edge(const struct device *port, struct gpio_callback *cb,
 		if (have_previous) {
 			if ((previous[side] ^ current) == 3) {
 				state.invalid_transitions[side]++;
-			} else {
+			} else if (current != previous[side]) {
+				state.transitions[side]++;
 				state.counts[side] += direction[side] *
 					quadrature_step(previous[side], current);
 			}

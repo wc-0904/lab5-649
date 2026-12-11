@@ -22,6 +22,8 @@ class FinalFeedbackTest(unittest.TestCase):
     def test_can_to_udp_and_timeout(self):
         c = Cockpit.__new__(Cockpit)
         c.last_rx = [0, 0]
+        c.peer_ready = [False] * 3
+        c.peer_waiting = [True] * 3
         c.heartbeat = [[0, 0] for _ in range(3)]
         c.seen_nodes = {1, 2, 3}
         c.agent = Mock()
